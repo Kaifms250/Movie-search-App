@@ -1,4 +1,8 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
+
+const OMDB_API_KEY = "7ccabf53";
+const FALLBACK_POSTER =
+  "https://via.placeholder.com/400x225/1C1A27/CCC3D8?text=No+Poster";
 
 const INITIAL_MOVIES = [
   {
@@ -219,7 +223,7 @@ function MovieCard({ movie, onOpen, onToggleFavorite }) {
           >
             star
           </span>
-          <span>{movie.rating.toFixed(1)}</span>
+          <span>{typeof movie.rating === "number" ? movie.rating.toFixed(1) : movie.rating || "—"}</span>
         </span>
         <button
           type="button"
@@ -248,7 +252,8 @@ function MovieCard({ movie, onOpen, onToggleFavorite }) {
         </h3>
         <div className="flex items-center justify-between gap-gutter-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
           <span className="font-mono text-mono-sm tabular-nums">
-            {movie.year} · {movie.runtime}
+            {movie.year}
+            {movie.runtime ? ` · ${movie.runtime}` : ""}
           </span>
           <span className="font-label text-label-md text-light-primary dark:text-dark-primary">
             {movie.genre}
@@ -286,11 +291,16 @@ function MovieSection({ title, movies, onOpen, onToggleFavorite }) {
 
 export default function App() {
   const [movies, setMovies] = useState(INITIAL_MOVIES);
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [favoriteExtras, setFavoriteExtras] = useState([]);
   const [query, setQuery] = useState("");
   const [genre, setGenre] = useState("All");
   const [sort, setSort] = useState("featured");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [activeMovieId, setActiveMovieId] = useState(null);
+  const [activeMovieDetails, setActiveMovieDetails] = useState(null);
   const [playingTrailer, setPlayingTrailer] = useState(false);
   const [showSuggestions, setShowSuggestions] = useState(false);
 
@@ -299,68 +309,237 @@ export default function App() {
   const drawerCloseBtnRef = useRef(null);
 
   const spotlightMovie = movies[0];
-  const activeMovie = useMemo(
-    () => movies.find((m) => m.id === activeMovieId) || null,
-    [movies, activeMovieId]
-  );
+  const allKnownMovies = useMemo(() => {
+    const byId = new Map();
+    movies.forEach((m) => byId.set(m.id, m));
+    favoriteExtras.forEach((m) => byId.set(m.id, m));
+    searchResults.forEach((m) => {
+      if (!byId.has(m.id)) byId.set(m.id, m);
+    });
+    return Array.from(byId.values());
+  }, [movies, favoriteExtras, searchResults]);
 
-  const favoritesCount = useMemo(
-    () => movies.filter((m) => m.favorite).length,
-    [movies]
-  );
+  const activeMovie = useMemo(() => {
+    if (!activeMovieId) return null;
+    return (
+      activeMovieDetails ||
+      allKnownMovies.find((m) => m.id === activeMovieId) ||
+      null
+    );
+  }, [activeMovieId, activeMovieDetails, allKnownMovies]);
+
+  const favoritesCount = useMemo(() => {
+    const localFavs = movies.filter((m) => m.favorite).length;
+    const extraFavs = favoriteExtras.filter((m) => m.favorite).length;
+    return localFavs + extraFavs;
+  }, [movies, favoriteExtras]);
+
+  const searchOmdb = useCallback(async (searchTerm) => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      setHasSearched(false);
+      setIsSearching(false);
+      return;
+    }
+    setIsSearching(true);
+    setHasSearched(true);
+    try {
+      const res = await fetch(
+        `https://www.omdbapi.com/?s=${encodeURIComponent(trimmed)}&apikey=${OMDB_API_KEY}`
+      );
+      const data = await res.json();
+      if (data.Response === "True" && Array.isArray(data.Search)) {
+        const mapped = data.Search.map((item) => ({
+          id: item.imdbID,
+          imdbID: item.imdbID,
+          title: item.Title,
+          year: Number(item.Year) || item.Year,
+          runtime: "",
+          rating: "IMDb",
+          genre: item.Type
+            ? item.Type.charAt(0).toUpperCase() + item.Type.slice(1)
+            : "Movie",
+          image: item.Poster && item.Poster !== "N/A" ? item.Poster : FALLBACK_POSTER,
+          director: "Loading...",
+          cast: "Loading...",
+          synopsis: "Loading movie details...",
+          favorite: false,
+          isOmdb: true,
+        }));
+        setSearchResults(mapped);
+      } else {
+        setSearchResults([]);
+      }
+    } catch (err) {
+      console.error("OMDb search error:", err);
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
+    }
+  }, []);
+
+  // Debounced live search when typing
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setSearchResults([]);
+      setHasSearched(false);
+      setIsSearching(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      searchOmdb(trimmed);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [query, searchOmdb]);
 
   const filteredMovies = useMemo(() => {
     const q = query.trim().toLowerCase();
-    let list = movies.filter((movie) => {
-      if (favoritesOnly && !movie.favorite) return false;
-      if (genre !== "All" && movie.genre !== genre) return false;
-      if (q) {
-        const hay = `${movie.title} ${movie.genre} ${movie.director} ${movie.cast} ${movie.year}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    let list;
+    if (favoritesOnly) {
+      list = [
+        ...movies.filter((m) => m.favorite),
+        ...favoriteExtras.filter((m) => m.favorite),
+      ];
+    } else if (hasSearched && q) {
+      const favIds = new Set([
+        ...movies.filter((m) => m.favorite).map((m) => m.id),
+        ...favoriteExtras.filter((m) => m.favorite).map((m) => m.id),
+      ]);
+      list = searchResults.map((m) => ({
+        ...m,
+        favorite: favIds.has(m.id),
+      }));
+    } else {
+      list = movies;
+    }
+
+    if (!hasSearched || favoritesOnly) {
+      list = list.filter((movie) => {
+        if (genre !== "All" && movie.genre !== genre) return false;
+        if (q) {
+          const hay = `${movie.title} ${movie.genre} ${movie.director} ${movie.cast} ${movie.year}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
 
     if (sort === "rating") {
-      list = [...list].sort((a, b) => b.rating - a.rating);
+      list = [...list].sort(
+        (a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0)
+      );
     } else if (sort === "year") {
-      list = [...list].sort((a, b) => b.year - a.year);
+      list = [...list].sort(
+        (a, b) => (Number(b.year) || 0) - (Number(a.year) || 0)
+      );
     }
     return list;
-  }, [movies, query, genre, sort, favoritesOnly]);
+  }, [movies, favoriteExtras, searchResults, hasSearched, query, genre, sort, favoritesOnly]);
 
   const suggestions = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [];
+    if (searchResults.length > 0) return searchResults.slice(0, 5);
     return movies
       .filter(
         (m) =>
           m.title.toLowerCase().includes(q) || m.genre.toLowerCase().includes(q)
       )
       .slice(0, 5);
-  }, [movies, query]);
+  }, [movies, searchResults, query]);
 
   const isDefaultBrowse =
     genre === "All" && !query.trim() && !favoritesOnly && sort === "featured";
 
   const toggleFavorite = (id) => {
-    setMovies((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, favorite: !m.favorite } : m))
+    const isLocal = movies.some((m) => m.id === id);
+    if (isLocal) {
+      setMovies((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, favorite: !m.favorite } : m))
+      );
+    } else {
+      setFavoriteExtras((prev) => {
+        const exists = prev.find((m) => m.id === id);
+        if (exists) {
+          return prev.filter((m) => m.id !== id);
+        }
+        const source =
+          (activeMovieDetails && activeMovieDetails.id === id
+            ? activeMovieDetails
+            : null) || searchResults.find((m) => m.id === id);
+        if (!source) return prev;
+        return [...prev, { ...source, favorite: true }];
+      });
+    }
+    setActiveMovieDetails((prev) =>
+      prev && prev.id === id ? { ...prev, favorite: !prev.favorite } : prev
     );
   };
 
-  const openDrawer = (movieId, playTrailer = false) => {
+  const openDrawer = async (movieId, playTrailer = false) => {
     setActiveMovieId(movieId);
     setPlayingTrailer(playTrailer);
+    const localMovie = allKnownMovies.find((m) => m.id === movieId);
+    setActiveMovieDetails(localMovie || null);
+
+    if (localMovie && localMovie.isOmdb) {
+      try {
+        const res = await fetch(
+          `https://www.omdbapi.com/?i=${encodeURIComponent(movieId)}&apikey=${OMDB_API_KEY}`
+        );
+        const data = await res.json();
+        if (data.Response === "True") {
+          setActiveMovieDetails((prev) => ({
+            ...(prev || localMovie),
+            id: data.imdbID,
+            imdbID: data.imdbID,
+            title: data.Title || localMovie.title,
+            year: data.Year || localMovie.year,
+            runtime: data.Runtime && data.Runtime !== "N/A" ? data.Runtime : "",
+            rating:
+              data.imdbRating && data.imdbRating !== "N/A"
+                ? data.imdbRating
+                : localMovie.rating,
+            genre:
+              data.Genre && data.Genre !== "N/A"
+                ? data.Genre.split(",")[0]
+                : localMovie.genre,
+            image:
+              data.Poster && data.Poster !== "N/A"
+                ? data.Poster
+                : localMovie.image,
+            director:
+              data.Director && data.Director !== "N/A"
+                ? data.Director
+                : "Unknown",
+            cast:
+              data.Actors && data.Actors !== "N/A" ? data.Actors : "Unknown",
+            synopsis:
+              data.Plot && data.Plot !== "N/A"
+                ? data.Plot
+                : "No synopsis available.",
+            favorite: localMovie.favorite,
+            isOmdb: true,
+          }));
+        }
+      } catch (err) {
+        console.error("OMDb detail error:", err);
+      }
+    }
   };
 
   const closeDrawer = () => {
     setActiveMovieId(null);
+    setActiveMovieDetails(null);
     setPlayingTrailer(false);
   };
 
   const resetAll = () => {
     setQuery("");
+    setSearchResults([]);
+    setHasSearched(false);
     setGenre("All");
     setSort("featured");
     setFavoritesOnly(false);
@@ -442,6 +621,7 @@ export default function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 setShowSuggestions(false);
+                searchOmdb(query);
               }}
               className="relative w-full"
             >
@@ -738,7 +918,16 @@ export default function App() {
         </section>
 
         {/* Movie Catalog Container */}
-        {filteredMovies.length > 0 ? (
+        {isSearching ? (
+          <section className="rounded-lg bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl text-center flex flex-col items-center gap-gutter-sm">
+            <span className="material-symbols-outlined text-display-lg text-light-primary dark:text-dark-primary animate-pulse" aria-hidden="true">
+              movie
+            </span>
+            <p className="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">
+              Searching movies for “{query.trim()}”…
+            </p>
+          </section>
+        ) : filteredMovies.length > 0 ? (
           <div className="flex flex-col gap-section">
             {isDefaultBrowse ? (
               <>
@@ -876,10 +1065,15 @@ export default function App() {
                     >
                       star
                     </span>
-                    <span>{activeMovie.rating.toFixed(1)}</span>
+                    <span>
+                      {typeof activeMovie.rating === "number"
+                        ? activeMovie.rating.toFixed(1)
+                        : activeMovie.rating || "—"}
+                    </span>
                   </span>
                   <span className="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-                    {activeMovie.year} · {activeMovie.runtime}
+                    {activeMovie.year}
+                    {activeMovie.runtime ? ` · ${activeMovie.runtime}` : ""}
                   </span>
                 </div>
 
